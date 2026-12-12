@@ -11,6 +11,7 @@ import binascii  # Base64 에러 처리를 위해 import
 import subprocess
 import librosa
 import shutil
+import time
 
 # 로깅 설정
 logging.basicConfig(level=logging.INFO)
@@ -276,7 +277,7 @@ def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25):
     return max_frames
 
 
-def handler(job):
+def _handler_impl(job, task_id):
     job_input = job.get("input", {})
 
     # job_input을 로깅할 때 base64 데이터는 truncate해서 출력
@@ -286,7 +287,6 @@ def handler(job):
             log_input[key] = truncate_base64_for_log(log_input[key])
 
     logger.info(f"Received job input: {log_input}")
-    task_id = f"task_{uuid.uuid4()}"
 
     # 입력 타입과 인물 수 확인
     input_type = job_input.get("input_type", "image")  # "image" 또는 "video"
@@ -430,6 +430,10 @@ def handler(job):
         # setdefault를 사용하여 'inputs' 딕셔너리가 없으면 생성
         inputs = prompt[sampler_node_id].setdefault("inputs", {})
         inputs["force_offload"] = force_offload
+        if job_input.get("seed") is not None:
+            inputs["seed"] = int(job_input["seed"])
+        if job_input.get("steps") is not None:
+            inputs["steps"] = int(job_input["steps"])
         logger.info(f"✅ 노드 {sampler_node_id} (WanVideoSampler) 업데이트됨: force_offload={force_offload}")
     else:
         logger.warning("⚠️ 경고: WanVideoSampler 노드를 찾을 수 없습니다. 워크플로우 기본값을 사용합니다.")
@@ -478,6 +482,9 @@ def handler(job):
         else:  # V2V_multi.json의 경우
             if "313" in prompt:
                 prompt["313"]["inputs"]["audio"] = wav_path_2
+        audio_type = job_input.get("audio_type") or job_input.get("multi_audio_type")
+        if audio_type in ("para", "add") and "194" in prompt:
+            prompt["194"]["inputs"]["multi_audio_type"] = audio_type
 
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
@@ -490,8 +497,6 @@ def handler(job):
     max_http_attempts = 180
     for http_attempt in range(max_http_attempts):
         try:
-            import urllib.request
-
             response = urllib.request.urlopen(http_url, timeout=5)
             logger.info(f"HTTP 연결 성공 (시도 {http_attempt+1})")
             break
@@ -509,8 +514,6 @@ def handler(job):
     # 웹소켓 연결 시도 (최대 3분)
     max_attempts = int(180 / 5)  # 3분 (1초에 한 번씩 시도)
     for attempt in range(max_attempts):
-        import time
-
         try:
             ws.connect(ws_url)
             logger.info(f"웹소켓 연결 성공 (시도 {attempt+1})")
@@ -528,13 +531,17 @@ def handler(job):
     output_video_path = None
     logger.info("출력 비디오 검색 중...")
 
-    for node_id in videos:
-        if videos[node_id]:
-            output_video_path = videos[node_id][0]
-            logger.info(f"노드 {node_id}에서 출력 비디오 발견: {output_video_path}")
-            break
-        else:
-            logger.info(f"노드 {node_id}는 비어있음")
+    if videos.get("131"):
+        output_video_path = videos["131"][0]
+        logger.info(f"노드 131에서 출력 비디오 발견: {output_video_path}")
+    else:
+        for node_id in videos:
+            if videos[node_id]:
+                output_video_path = videos[node_id][0]
+                logger.info(f"노드 {node_id}에서 출력 비디오 발견: {output_video_path}")
+                break
+            else:
+                logger.info(f"노드 {node_id}는 비어있음")
 
     if not output_video_path:
         logger.error("출력 비디오를 찾을 수 없습니다. 모든 노드가 비어있습니다.")
@@ -609,6 +616,15 @@ def handler(job):
         except Exception as e:
             logger.error(f"❌ Base64 인코딩 실패: {e}")
             return {"error": f"Base64 인코딩 실패: {e}"}
+
+
+def handler(job):
+    task_id = f"task_{uuid.uuid4()}"
+    try:
+        return _handler_impl(job, task_id)
+    finally:
+        if os.path.isdir(task_id):
+            shutil.rmtree(task_id, ignore_errors=True)
 
 
 runpod.serverless.start({"handler": handler})
