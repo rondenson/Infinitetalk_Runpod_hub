@@ -29,6 +29,16 @@ def truncate_base64_for_log(base64_str, max_length=50):
 
 server_address = os.getenv("SERVER_ADDRESS", "127.0.0.1")
 client_id = str(uuid.uuid4())
+COMFY_INPUT_DIR = os.getenv("COMFY_INPUT_DIR", "/ComfyUI/input")
+
+
+def comfy_input_name(path):
+    """Return path relative to COMFY_INPUT_DIR so ComfyUI LoadImage/LoadAudio validation passes."""
+    abs_path = os.path.abspath(path)
+    abs_dir = os.path.abspath(COMFY_INPUT_DIR)
+    if abs_path.startswith(abs_dir + os.sep):
+        return os.path.relpath(abs_path, abs_dir)
+    return path
 
 
 def download_file_from_url(url, output_path):
@@ -80,21 +90,28 @@ def save_base64_to_file(base64_data, temp_dir, output_filename):
 
 
 def process_input(input_data, temp_dir, output_filename, input_type):
-    """입력 데이터를 처리하여 파일 경로를 반환하는 함수"""
+    """입력 데이터를 ComfyUI input 디렉토리에 스테이징하고 전체 파일 경로를 반환"""
+    os.makedirs(COMFY_INPUT_DIR, exist_ok=True)
+    staged_name = f"{temp_dir}_{output_filename}"
+    staged_path = os.path.abspath(os.path.join(COMFY_INPUT_DIR, staged_name))
+
     if input_type == "path":
-        # 경로인 경우 그대로 반환
         logger.info(f"📁 경로 입력 처리: {input_data}")
+        abs_in = os.path.abspath(input_data)
+        abs_dir = os.path.abspath(COMFY_INPUT_DIR)
+        if abs_in.startswith(abs_dir + os.sep):
+            return abs_in
+        if os.path.exists(input_data):
+            shutil.copy2(input_data, staged_path)
+            logger.info(f"✅ 경로 입력을 ComfyUI input으로 복사: {input_data} -> {staged_path}")
+            return staged_path
         return input_data
     elif input_type == "url":
-        # URL인 경우 다운로드
         logger.info(f"🌐 URL 입력 처리: {input_data}")
-        os.makedirs(temp_dir, exist_ok=True)
-        file_path = os.path.abspath(os.path.join(temp_dir, output_filename))
-        return download_file_from_url(input_data, file_path)
+        return download_file_from_url(input_data, staged_path)
     elif input_type == "base64":
-        # Base64인 경우 디코딩하여 저장
         logger.info(f"🔢 Base64 입력 처리")
-        return save_base64_to_file(input_data, temp_dir, output_filename)
+        return save_base64_to_file(input_data, COMFY_INPUT_DIR, staged_name)
     else:
         raise Exception(f"지원하지 않는 입력 타입: {input_type}")
 
@@ -140,9 +157,10 @@ def queue_prompt(prompt, input_type="image", person_count="single"):
         logger.info(f"프롬프트 전송 성공: {result}")
         return result
     except urllib.error.HTTPError as e:
+        err_body = e.read().decode("utf-8", errors="replace")
         logger.error(f"HTTP 에러 발생: {e.code} - {e.reason}")
-        logger.error(f"응답 내용: {e.read().decode('utf-8')}")
-        raise
+        logger.error(f"응답 내용: {err_body}")
+        raise RuntimeError(f"ComfyUI HTTP {e.code} {e.reason}: {err_body}") from None
     except Exception as e:
         logger.error(f"프롬프트 전송 중 오류: {e}")
         raise
@@ -316,7 +334,7 @@ def _handler_impl(job, task_id):
             )
         else:
             # 기본값 사용
-            media_path = "/examples/image.jpg"
+            media_path = process_input("/examples/image.jpg", task_id, "input_image.jpg", "path")
             logger.info("기본 이미지 파일을 사용합니다: /examples/image.jpg")
     else:  # video
         # 비디오 입력 처리 (video_path, video_url, video_base64 중 하나만 사용)
@@ -334,7 +352,7 @@ def _handler_impl(job, task_id):
             )
         else:
             # 기본값 사용 (비디오가 없는 경우 기본 이미지 사용)
-            media_path = "/examples/image.jpg"
+            media_path = process_input("/examples/image.jpg", task_id, "input_image.jpg", "path")
             logger.info("기본 이미지 파일을 사용합니다: /examples/image.jpg")
 
     # 오디오 입력 처리 (wav_path, wav_url, wav_base64 중 하나만 사용)
@@ -355,7 +373,7 @@ def _handler_impl(job, task_id):
         )
     else:
         # 기본값 사용
-        wav_path = "/examples/audio.mp3"
+        wav_path = process_input("/examples/audio.mp3", task_id, "input_audio.mp3", "path")
         logger.info("기본 오디오 파일을 사용합니다: /examples/audio.mp3")
 
     # 다중 인물용 두 번째 오디오 처리
@@ -457,16 +475,16 @@ def _handler_impl(job, task_id):
     if person_count == "multi" and wav_path_2:
         logger.info(f"두 번째 오디오 파일 크기: {os.path.getsize(wav_path_2)} bytes")
 
-    # 워크플로우 노드 설정
+    # 워크플로우 노드 설정 (ComfyUI input 상대 경로 사용)
     if input_type == "image":
         # I2V 워크플로우: 이미지 입력 설정
-        prompt["284"]["inputs"]["image"] = media_path
+        prompt["284"]["inputs"]["image"] = comfy_input_name(media_path)
     else:
         # V2V 워크플로우: 비디오 입력 설정
-        prompt["228"]["inputs"]["video"] = media_path
+        prompt["228"]["inputs"]["video"] = comfy_input_name(media_path)
 
     # 공통 설정
-    prompt["125"]["inputs"]["audio"] = wav_path
+    prompt["125"]["inputs"]["audio"] = comfy_input_name(wav_path)
     prompt["241"]["inputs"]["positive_prompt"] = prompt_text
     prompt["245"]["inputs"]["value"] = width
     prompt["246"]["inputs"]["value"] = height
@@ -478,10 +496,10 @@ def _handler_impl(job, task_id):
         # 워크플로우 타입에 따라 두 번째 오디오 노드 설정
         if input_type == "image":  # I2V_multi.json의 경우
             if "307" in prompt:
-                prompt["307"]["inputs"]["audio"] = wav_path_2
+                prompt["307"]["inputs"]["audio"] = comfy_input_name(wav_path_2)
         else:  # V2V_multi.json의 경우
             if "313" in prompt:
-                prompt["313"]["inputs"]["audio"] = wav_path_2
+                prompt["313"]["inputs"]["audio"] = comfy_input_name(wav_path_2)
         audio_type = job_input.get("audio_type") or job_input.get("multi_audio_type")
         if audio_type in ("para", "add") and "194" in prompt:
             prompt["194"]["inputs"]["multi_audio_type"] = audio_type
@@ -618,13 +636,25 @@ def _handler_impl(job, task_id):
             return {"error": f"Base64 인코딩 실패: {e}"}
 
 
+def _cleanup_task_files(task_id):
+    if os.path.isdir(task_id):
+        shutil.rmtree(task_id, ignore_errors=True)
+    if os.path.isdir(COMFY_INPUT_DIR):
+        prefix = f"{task_id}_"
+        for fname in os.listdir(COMFY_INPUT_DIR):
+            if fname.startswith(prefix):
+                try:
+                    os.remove(os.path.join(COMFY_INPUT_DIR, fname))
+                except OSError:
+                    pass
+
+
 def handler(job):
     task_id = f"task_{uuid.uuid4()}"
     try:
         return _handler_impl(job, task_id)
     finally:
-        if os.path.isdir(task_id):
-            shutil.rmtree(task_id, ignore_errors=True)
+        _cleanup_task_files(task_id)
 
 
 runpod.serverless.start({"handler": handler})
