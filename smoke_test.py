@@ -16,7 +16,7 @@ from pathlib import Path
 
 os.chdir("/ComfyUI")
 sys.path.insert(0, "/ComfyUI")
-sys.argv = ["main.py", "--cpu"]
+sys.argv = ["main.py", "--cpu", "--disable-assets"]
 
 STUBS = [
     "/ComfyUI/models/diffusion_models/Wan2_1-InfiniteTalk-Single_fp8_e4m3fn_scaled_KJ.safetensors",
@@ -97,9 +97,11 @@ def run():
 
     nodes.load_custom_node = tracked
 
+    from app.assets.manager import default_asset_manager
+
     async def _init():
-        server.PromptServer(asyncio.get_running_loop())
-        res = nodes.init_extra_nodes(init_custom_nodes=True)
+        server.PromptServer(asyncio.get_running_loop(), default_asset_manager())
+        res = nodes.init_extra_nodes(init_custom_nodes=True, init_api_nodes=False)
         if inspect.isawaitable(res):
             await res
 
