@@ -183,21 +183,6 @@
       "title": "WanVideo Lora Select"
     }
   },
-  "177": {
-    "inputs": {
-      "backend": "inductor",
-      "fullgraph": false,
-      "mode": "default",
-      "dynamic": false,
-      "dynamo_cache_size_limit": 64,
-      "compile_transformer_blocks_only": true,
-      "dynamo_recompile_limit": 128
-    },
-    "class_type": "WanVideoTorchCompileSettings",
-    "_meta": {
-      "title": "WanVideo Torch Compile Settings"
-    }
-  },
   "192": {
     "inputs": {
       "width": [
@@ -256,6 +241,10 @@
       ],
       "audio_2": [
         "314",
+        0
+      ],
+      "ref_target_masks": [
+        "900",
         0
       ]
     },
@@ -435,19 +424,6 @@
       "title": "Get Image Size & Count"
     }
   },
-  "293": {
-    "inputs": {
-      "preview": "284",
-      "source": [
-        "194",
-        2
-      ]
-    },
-    "class_type": "PreviewAny",
-    "_meta": {
-      "title": "미리보기 아무거나"
-    }
-  },
   "299": {
     "inputs": {
       "inputcount": 2,
@@ -569,6 +545,19 @@
     "class_type": "MelBandRoFormerSampler",
     "_meta": {
       "title": "Mel-Band RoFormer Sampler"
+    }
+  },
+  "900": {
+    "inputs": {
+      "image": [
+        "231",
+        0
+      ],
+      "boxes_json": "null"
+    },
+    "class_type": "InfiniteTalkSpeakerMasks",
+    "_meta": {
+      "title": "InfiniteTalk Speaker Masks"
     }
   }
 }

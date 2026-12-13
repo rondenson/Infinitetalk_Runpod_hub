@@ -215,11 +215,12 @@ def get_videos(ws, prompt, input_type="image", person_count="single"):
     for node_id in history["outputs"]:
         node_output = history["outputs"][node_id]
         videos_output = []
-        if "gifs" in node_output:
+        media_items = list(node_output.get("gifs", [])) + list(node_output.get("videos", []))
+        if media_items:
             logger.info(
-                f"노드 {node_id}에서 {len(node_output['gifs'])}개의 비디오 발견"
+                f"노드 {node_id}에서 {len(media_items)}개의 비디오 발견"
             )
-            for idx, video in enumerate(node_output["gifs"]):
+            for idx, video in enumerate(media_items):
                 # fullpath를 그대로 반환 (base64 인코딩하지 않음)
                 video_path = video["fullpath"]
                 logger.info(f"비디오 파일 경로: {video_path}")
@@ -271,17 +272,15 @@ def get_audio_duration(audio_path):
         return None
 
 
-def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25):
-    """오디오 길이를 기반으로 max_frames를 계산"""
+def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25, audio_type="para"):
+    """오디오 길이를 기반으로 max_frames를 계산 (clamp 81..1500)"""
     durations = []
 
-    # 첫 번째 오디오 길이 계산
     duration1 = get_audio_duration(wav_path)
     if duration1 is not None:
         durations.append(duration1)
         logger.info(f"첫 번째 오디오 길이: {duration1:.2f}초")
 
-    # 두 번째 오디오 길이 계산 (multi person인 경우)
     if wav_path_2:
         duration2 = get_audio_duration(wav_path_2)
         if duration2 is not None:
@@ -292,12 +291,14 @@ def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25):
         logger.warning("오디오 길이를 계산할 수 없습니다. 기본값 81을 사용합니다.")
         return 81
 
-    # 가장 긴 오디오 길이를 기준으로 max_frames 계산
-    max_duration = max(durations)
-    max_frames = int(max_duration * fps) + 81
+    total_duration = sum(durations) if (wav_path_2 and audio_type == "add") else max(durations)
+    required_frames = int(total_duration * fps) + 81
+    if required_frames > 1500:
+        raise ValueError(f"Audio requires {required_frames} frames ({total_duration:.2f}s); max supported is 1500")
+    max_frames = max(81, required_frames)
 
     logger.info(
-        f"가장 긴 오디오 길이: {max_duration:.2f}초, 계산된 max_frames: {max_frames}"
+        f"오디오 길이 ({audio_type}): {total_duration:.2f}초, 계산된 max_frames: {max_frames}"
     )
     return max_frames
 
@@ -407,16 +408,20 @@ def _handler_impl(job, task_id):
     width = job_input.get("width", 512)
     height = job_input.get("height", 512)
 
-    # max_frame 설정 (입력이 없으면 오디오 길이 기반으로 자동 계산)
+    audio_type = job_input.get("audio_type") or job_input.get("multi_audio_type") or "para"
     max_frame = job_input.get("max_frame")
     if max_frame is None:
         logger.info(
             "max_frame이 입력되지 않았습니다. 오디오 길이를 기반으로 자동 계산합니다."
         )
         max_frame = calculate_max_frames_from_audio(
-            wav_path, wav_path_2 if person_count == "multi" else None
+            wav_path, wav_path_2 if person_count == "multi" else None, audio_type=audio_type
         )
     else:
+        req_mf = int(max_frame)
+        if req_mf > 1500:
+            raise ValueError(f"Requested max_frame={req_mf} exceeds limit 1500")
+        max_frame = max(81, req_mf)
         logger.info(f"사용자 지정 max_frame: {max_frame}")
 
     logger.info(
@@ -507,9 +512,14 @@ def _handler_impl(job, task_id):
         else:  # V2V_multi.json의 경우
             if "313" in prompt:
                 prompt["313"]["inputs"]["audio"] = comfy_input_name(wav_path_2)
-        audio_type = job_input.get("audio_type") or job_input.get("multi_audio_type")
         if audio_type in ("para", "add") and "194" in prompt:
             prompt["194"]["inputs"]["multi_audio_type"] = audio_type
+        if "900" in prompt and "bboxes" in job_input and job_input["bboxes"] is not None:
+            prompt["900"]["inputs"]["boxes_json"] = json.dumps(job_input["bboxes"], allow_nan=False)
+
+    if os.path.exists("/tmp/disable_sageattn") and "122" in prompt:
+        logger.warning("SageAttention disabled by startup preflight; switching node 122 to sdpa")
+        prompt["122"]["inputs"]["attention_mode"] = "sdpa"
 
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
@@ -557,7 +567,19 @@ def _handler_impl(job, task_id):
     logger.info("출력 비디오 검색 중...")
 
     if videos.get("131"):
-        output_video_path = videos["131"][0]
+        cand = videos["131"]
+        audio_vids = [p for p in cand if "-audio" in os.path.basename(p).lower()]
+        if audio_vids:
+            output_video_path = audio_vids[0]
+        else:
+            # Verify via ffprobe that fallback candidate actually has an audio stream
+            output_video_path = cand[-1]
+            probe = subprocess.run(
+                ["ffprobe", "-v", "error", "-select_streams", "a:0", "-show_entries", "stream=codec_name", "-of", "csv=p=0", output_video_path],
+                capture_output=True, text=True, timeout=15,
+            )
+            if not probe.stdout.strip():
+                raise RuntimeError(f"VHS node 131 produced no audio-muxed MP4: {cand!r}")
         logger.info(f"노드 131에서 출력 비디오 발견: {output_video_path}")
     else:
         for node_id in videos:
