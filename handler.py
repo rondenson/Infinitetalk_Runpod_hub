@@ -191,6 +191,13 @@ def get_videos(ws, prompt, input_type="image", person_count="single"):
         out = ws.recv()
         if isinstance(out, str):
             message = json.loads(out)
+            if message["type"] == "execution_error":
+                err = message.get("data", {})
+                if err.get("prompt_id") == prompt_id:
+                    raise RuntimeError(
+                        f"ComfyUI node {err.get('node_id')} ({err.get('node_type')}) error: "
+                        f"{err.get('exception_type')}: {err.get('exception_message')}"
+                    )
             if message["type"] == "executing":
                 data = message["data"]
                 if data["node"] is not None:
