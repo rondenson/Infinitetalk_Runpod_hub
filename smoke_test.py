@@ -150,6 +150,22 @@ def run():
             return await res if inspect.isawaitable(res) else res
         vr = asyncio.run(_val())
         assert vr[0], f"{name} ComfyUI validation failed: {json.dumps(vr[1:], default=str)[:3000]}"
+        # Validate v7 optimized graphs (480p swap=0 + 720p + clean_speech MelBandRoFormer bypass)
+        import handler as _hmod
+        for _w, _h, _exp_swap in ((480, 832, 0), (720, 1280, 10 if "single" in name else 20)):
+            wf_v7 = json.loads(json.dumps(wf))
+            _m = _hmod.apply_v7_optimizations(wf_v7, {"clean_speech": True}, _w, _h, "multi" if "multi" in name else "single")
+            assert _m["blocks_to_swap"] == _exp_swap, (name, _w, _h, _m)
+            assert not any(nd.get("class_type", "").startswith("MelBandRoFormer") for nd in wf_v7.values()), name
+            if _exp_swap == 0:
+                assert "134" not in wf_v7 and "block_swap_args" not in wf_v7["122"]["inputs"]
+            else:
+                assert wf_v7["134"]["inputs"]["blocks_to_swap"] == _exp_swap
+            async def _val_v7():
+                res = execution.validate_prompt(*(("smoke_v7", wf_v7, None) if sig_n == 3 else (wf_v7,)))
+                return await res if inspect.isawaitable(res) else res
+            vr_v7 = asyncio.run(_val_v7())
+            assert vr_v7[0], f"{name} v7 ({_w}x{_h}) validation failed: {json.dumps(vr_v7[1:], default=str)[:3000]}"
 
     # 4. Execute patched WanVideoWrapper multitalk/wav2vec2.py forward on transformers 5
     embed_node = M["MultiTalkWav2VecEmbeds"]

@@ -303,7 +303,112 @@ def calculate_max_frames_from_audio(wav_path, wav_path_2=None, fps=25, audio_typ
     return max_frames
 
 
+
+ALLOWED_SCHEDULERS = ("dpm++_sde", "euler", "unipc", "lcm")
+
+
+def get_gpu_system_stats():
+    """Fetch lightweight GPU name/VRAM telemetry from ComfyUI /system_stats (best-effort)."""
+    try:
+        url = f"http://{server_address}:8188/system_stats"
+        with urllib.request.urlopen(url, timeout=3) as resp:
+            data = json.loads(resp.read())
+        devs = data.get("devices") or []
+        if devs and isinstance(devs[0], dict):
+            d0 = devs[0]
+            return {
+                "gpu_name": d0.get("name"),
+                "vram_total_mb": round(d0.get("vram_total", 0) / (1024 * 1024)) if d0.get("vram_total") else None,
+                "vram_free_mb": round(d0.get("vram_free", 0) / (1024 * 1024)) if d0.get("vram_free") else None,
+            }
+    except Exception:
+        pass
+    return {}
+
+
+def apply_v7_optimizations(prompt, job_input, width, height, person_count):
+    """Apply resolution-aware block swap, clean-speech bypass, and optional zero-rebuild knobs."""
+    raw_swap = job_input.get("blocks_to_swap")
+    if raw_swap is not None:
+        if isinstance(raw_swap, bool) or not isinstance(raw_swap, int) or not (0 <= raw_swap <= 40):
+            raise ValueError(f"blocks_to_swap must be an integer 0..40, got {raw_swap!r}")
+        blocks_to_swap = raw_swap
+    else:
+        pixels = int(width) * int(height)
+        if pixels <= 480 * 832:
+            blocks_to_swap = 0
+        elif person_count == "single":
+            blocks_to_swap = 10
+        else:
+            blocks_to_swap = 20
+
+    if "134" in prompt and prompt["134"].get("class_type") == "WanVideoBlockSwap":
+        if blocks_to_swap == 0:
+            if "122" in prompt and "block_swap_args" in prompt["122"].get("inputs", {}):
+                del prompt["122"]["inputs"]["block_swap_args"]
+            del prompt["134"]
+        else:
+            prompt["134"]["inputs"]["blocks_to_swap"] = blocks_to_swap
+
+    clean_speech = job_input.get("clean_speech", True)
+    if not isinstance(clean_speech, bool):
+        raise ValueError(f"clean_speech must be a boolean, got {clean_speech!r}")
+    if clean_speech:
+        roformer_samplers = {
+            nid: nd["inputs"].get("audio")
+            for nid, nd in prompt.items()
+            if nd.get("class_type") == "MelBandRoFormerSampler"
+            and isinstance(nd.get("inputs", {}).get("audio"), list)
+        }
+        if roformer_samplers:
+            for nd in prompt.values():
+                inp = nd.get("inputs")
+                if not isinstance(inp, dict):
+                    continue
+                for k, v in list(inp.items()):
+                    if isinstance(v, list) and len(v) == 2 and str(v[0]) in roformer_samplers:
+                        inp[k] = roformer_samplers[str(v[0])]
+            for nid in list(prompt.keys()):
+                if prompt[nid].get("class_type") in ("MelBandRoFormerSampler", "MelBandRoFormerModelLoader"):
+                    del prompt[nid]
+
+    scheduler = job_input.get("scheduler")
+    if scheduler is not None:
+        if scheduler not in ALLOWED_SCHEDULERS:
+            raise ValueError(f"scheduler must be one of {ALLOWED_SCHEDULERS}, got {scheduler!r}")
+        for nd in prompt.values():
+            if nd.get("class_type") == "WanVideoSampler":
+                nd.setdefault("inputs", {})["scheduler"] = scheduler
+
+    tiled_vae = job_input.get("tiled_vae")
+    if tiled_vae is not None:
+        if not isinstance(tiled_vae, bool):
+            raise ValueError(f"tiled_vae must be a boolean, got {tiled_vae!r}")
+        if "192" in prompt and "tiled_vae" in prompt["192"].get("inputs", {}):
+            prompt["192"]["inputs"]["tiled_vae"] = tiled_vae
+        if "130" in prompt and "enable_vae_tiling" in prompt["130"].get("inputs", {}):
+            prompt["130"]["inputs"]["enable_vae_tiling"] = tiled_vae
+
+    eff_scheduler = None
+    eff_steps = None
+    for nd in prompt.values():
+        if nd.get("class_type") == "WanVideoSampler":
+            eff_scheduler = nd.get("inputs", {}).get("scheduler")
+            eff_steps = nd.get("inputs", {}).get("steps")
+            break
+
+    return {
+        "worker_version": "v7",
+        "blocks_to_swap": blocks_to_swap,
+        "clean_speech": clean_speech,
+        "scheduler": eff_scheduler,
+        "steps": eff_steps,
+        "tiled_vae": tiled_vae if tiled_vae is not None else False,
+    }
+
+
 def _handler_impl(job, task_id):
+    job_t0 = time.monotonic()
     job_input = job.get("input", {})
 
     # job_input을 로깅할 때 base64 데이터는 truncate해서 출력
@@ -463,7 +568,10 @@ def _handler_impl(job, task_id):
         if job_input.get("seed") is not None:
             inputs["seed"] = int(job_input["seed"])
         if job_input.get("steps") is not None:
-            inputs["steps"] = int(job_input["steps"])
+            raw_steps = job_input["steps"]
+            if isinstance(raw_steps, bool) or not isinstance(raw_steps, int) or not (2 <= raw_steps <= 30):
+                raise ValueError(f"steps must be an integer 2..30, got {raw_steps!r}")
+            inputs["steps"] = raw_steps
         logger.info(f"✅ 노드 {sampler_node_id} (WanVideoSampler) 업데이트됨: force_offload={force_offload}")
     else:
         logger.warning("⚠️ 경고: WanVideoSampler 노드를 찾을 수 없습니다. 워크플로우 기본값을 사용합니다.")
@@ -520,6 +628,14 @@ def _handler_impl(job, task_id):
     if os.path.exists("/tmp/disable_sageattn") and "122" in prompt:
         logger.warning("SageAttention disabled by startup preflight; switching node 122 to sdpa")
         prompt["122"]["inputs"]["attention_mode"] = "sdpa"
+
+    v7_metrics = apply_v7_optimizations(prompt, job_input, width, height, person_count)
+    v7_metrics["attention_mode"] = prompt.get("122", {}).get("inputs", {}).get("attention_mode")
+    v7_metrics["width"] = int(width)
+    v7_metrics["height"] = int(height)
+    v7_metrics["max_frame"] = int(max_frame)
+    v7_metrics["person_count"] = person_count
+    logger.info(f"🚀 v7 optimizations applied: {v7_metrics}")
 
     ws_url = f"ws://{server_address}:8188/ws?clientId={client_id}"
     logger.info(f"Connecting to WebSocket: {ws_url}")
@@ -634,7 +750,10 @@ def _handler_impl(job, task_id):
                     f"⚠️ 파일 크기가 일치하지 않습니다: 원본={source_file_size}, 복사본={copied_file_size}"
                 )
 
-            return {"video_path": output_path}
+            v7_metrics.update(get_gpu_system_stats())
+            v7_metrics["video_bytes"] = source_file_size
+            v7_metrics["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+            return {"video_path": output_path, "metrics": v7_metrics}
 
         except Exception as e:
             logger.error(f"❌ 비디오 복사 실패: {e}")
@@ -658,7 +777,10 @@ def _handler_impl(job, task_id):
             logger.info(
                 f"✅ Base64 인코딩된 비디오 반환: {truncate_base64_for_log(video_data)}"
             )
-            return {"video": video_data}
+            v7_metrics.update(get_gpu_system_stats())
+            v7_metrics["video_bytes"] = file_size
+            v7_metrics["elapsed_s"] = round(time.monotonic() - job_t0, 2)
+            return {"video": video_data, "metrics": v7_metrics}
 
         except Exception as e:
             logger.error(f"❌ Base64 인코딩 실패: {e}")
@@ -686,4 +808,5 @@ def handler(job):
         _cleanup_task_files(task_id)
 
 
-runpod.serverless.start({"handler": handler})
+if __name__ == "__main__":
+    runpod.serverless.start({"handler": handler})
